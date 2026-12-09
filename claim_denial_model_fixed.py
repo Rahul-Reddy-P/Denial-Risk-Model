@@ -1,4 +1,4 @@
-"""Fixed claim denial risk prediction pipeline without leakage or metric bugs."""
+"""Fixed claim denial risk pipeline without leakage or metric bugs."""
 
 import numpy as np
 import pandas as pd
@@ -13,7 +13,7 @@ from sklearn.preprocessing import StandardScaler
 
 from claim_denial_model import REVIEW_CAPACITY_PER_DAY, SEED, load_claims
 
-# Only features known BEFORE claim submission are allowed (excludes days_to_payment).
+# Keep only attributes known before submitting the claim (no days_to_payment).
 FEATURES = [
     "prior_auth",
     "needs_auth",
@@ -27,7 +27,7 @@ PRIOR_SMOOTHING = 5.0
 
 
 def precision_recall(y_true, y_pred):
-    """Compute binary precision and recall with zero-division guards."""
+    """Return binary precision and recall with zero-division guards."""
     y_true = np.asarray(y_true)
     y_pred = np.asarray(y_pred)
     tp = int(((y_pred == 1) & (y_true == 1)).sum())
@@ -39,16 +39,16 @@ def precision_recall(y_true, y_pred):
 
 
 def add_features(df, train_end_date, smoothing=PRIOR_SMOOTHING):
-    """Engineer pre-submission features with strictly causal patient denial history."""
+    """Build pre-submission features and causal patient denial history."""
     df = df.copy()
     df["submit_date"] = df["service_date"] + pd.to_timedelta(df["days_to_submit"], unit="D")
     df["resolution_date"] = df["submit_date"] + pd.to_timedelta(df["days_to_payment"], unit="D")
 
-    # Compute baseline denial rate strictly from the training split.
+    # Baseline denial rate comes only from the training window.
     train_closed = df[(df["status"] == "closed") & (df["service_date"] <= train_end_date)]
     global_prior = float(train_closed["denied"].mean()) if len(train_closed) else 0.0
 
-    # Index resolved claims by patient sorted by resolution_date to prevent lookahead leakage.
+    # Sort resolved claims per patient by resolution_date so each claim only sees past outcomes.
     resolved = df.loc[
         (df["status"] == "closed") & df["denied"].notna() & df["resolution_date"].notna(),
         ["patient_id", "resolution_date", "denied"],
@@ -78,7 +78,7 @@ def add_features(df, train_end_date, smoothing=PRIOR_SMOOTHING):
 
 
 def split_chronologically(closed_df, train_frac=0.60, val_frac=0.20):
-    """Sort closed claims by service_date and split into train, validation, and test sets."""
+    """Sort closed claims by service_date and split into train, val, and test."""
     ordered = closed_df.sort_values("service_date").reset_index(drop=True)
     n = len(ordered)
     train_end = int(n * train_frac)
@@ -87,7 +87,7 @@ def split_chronologically(closed_df, train_frac=0.60, val_frac=0.20):
 
 
 def tune_threshold(y_true, probs, step=0.01):
-    """Select the probability threshold maximizing F1 on the validation set."""
+    """Pick the probability cutoff maximizing F1 on the validation split."""
     best_threshold, best_f1 = 0.50, -1.0
     for t in np.arange(0.05, 0.90, step):
         p, r = precision_recall(y_true, (probs >= t).astype(int))
@@ -98,7 +98,7 @@ def tune_threshold(y_true, probs, step=0.01):
 
 
 def apply_daily_hold_policy(pending_df, probs, threshold, capacity_per_day=REVIEW_CAPACITY_PER_DAY):
-    """Hold high-risk pending claims above threshold, capped at daily review capacity."""
+    """Flag pending claims at or above threshold, capped at capacity_per_day per day."""
     scored = pending_df.copy()
     scored["denial_prob"] = probs
     scored["expected_denied_usd"] = scored["denial_prob"] * scored["billed_amount"]

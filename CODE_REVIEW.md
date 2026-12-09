@@ -1,80 +1,71 @@
-# Claim Denial Risk Model — Code Review & Technical Assessment
+# Claim Denial Model Review
 
-> **Production Readiness Verdict: DO NOT DEPLOY NEXT SPRINT.**
-> The baseline model reports **0.917 ROC AUC** and **0.928 Precision / 0.928 Recall** in testing, but this performance is an artifact of severe target leakage, train/test duplication, and a broken recall metric. When evaluated on the actual pending workload (no post-payment outcomes available), true production performance collapses to **0.638 ROC AUC** and **0.250 Recall** (catching only 15 of 60 denials while leaving 75% unflagged).
+Short answer: this is not ready to ship next sprint.
 
----
+The script prints a 0.917 ROC AUC and 0.928 precision and recall, which looks great on the surface. Once you strip out the leakage and fix the evaluation bug, the model's actual performance on pending claims (where we do not know payment outcomes yet) drops to 0.638 ROC AUC and 0.250 recall. It only flags 41 of 500 pending claims and misses about three-quarters of the denials.
 
-## 1. Script Walkthrough: What Each Stage Does & What the Model Learns
+## 1. How the script works and what it actually learns
 
-### Stage 1: Data Generation (`load_claims`)
-Generates `10,500` synthetic claims across `2,000` patients:
-- **Closed claims (`10,000` rows, Jan 2024 – Jun 2025):** Historical claims with known payer outcomes (`denied` ~11.5%).
-- **Pending claims (`500` rows, 1–5 Jul 2025):** Unsubmitted claims for the current week, where `denied` and `days_to_payment` are `NaN`.
-- **True underlying denial mechanism:** A latent `patient_risk ~ N(0, 0.8)` plus two deterministic risk drivers:
-  - Missing prior authorization: `(needs_auth == 1) & (prior_auth == 0)` (`+2.0` log-odds)
-  - Late filing: `days_to_submit > 90` (`+1.5` log-odds)
-- **Post-outcome column:** `days_to_payment` is generated *from* `denied` (`Gamma(6, 9)` ≈ 54 days when denied vs. `Gamma(5, 7)` ≈ 35 days when paid), and masked to `NaN` for pending claims.
+`load_claims()` generates 10,500 synthetic claims across 2,000 patients: 10,000 closed claims from Jan 2024 to Jun 2025 (roughly 11.5% denied) and 500 pending claims from Jul 1 to Jul 5, 2025 where `denied` and `days_to_payment` are `NaN`. Under the hood, denials come from a hidden per-patient risk term (`Normal(0, 0.8)`) plus two main rules: imaging or surgery claims without prior auth (`+2.0` log-odds), and claims submitted more than 90 days after service (`+1.5` log-odds). `days_to_payment` is sampled *after* `denied` is already decided (~54 days for denied claims vs ~35 days for paid claims).
 
-### Stage 2: Feature Engineering (`add_features`)
-Computes `late_filing`, `billed_amount_k`, and `patient_denial_rate = df.groupby("patient_id")["denied"].transform("mean")`, then replaces all `NaN` values across `FEATURES` with `0`.
-- **What happens:** Every closed claim's `patient_denial_rate` includes its *own* label and *future* claims for that patient. Meanwhile, `days_to_payment` is kept as `0` for pending claims and `~37` days on average for closed claims.
+`add_features()` builds `late_filing`, `billed_amount_k`, and `patient_denial_rate` by grouping the whole dataframe by `patient_id` and taking the mean of `denied`, then fills all `NaN`s in `FEATURES` with `0`.
 
-### Stage 3: Balancing & Splitting (`balance` + `main`)
-Oversamples `denied == 1` with replacement to match `len(paid)` (~8,850 rows per class), shuffles the combined DataFrame, calls `data.sort_values("service_date")` without assigning the result, and slices the first 80% as `train` and the remaining 20% as `test`.
+`main()` runs `balance(closed)` to oversample denied rows up to a 50/50 split, calls `data.sort_values("service_date")` without saving the returned dataframe, slices 80/20 by row position, trains `LogisticRegression(max_iter=1000)` on raw unscaled features, loops over thresholds on the test set using `precision_recall()`, and finally scores pending claims with `model.predict()`.
 
-### Stage 4: Training, Threshold Tuning & Scoring
-Fits `LogisticRegression(max_iter=1000)` on unscaled features, searches thresholds `[0.10, 0.90]` on `test` using a buggy `precision_recall` helper, prints feature weights, and flags pending claims using `model.predict(pending[FEATURES])` (hard threshold `0.50`).
+Because of those steps, the logistic regression never really learns the pre-submission risk rules. Instead, it leans on two shortcuts that vanish in production:
+1. `patient_denial_rate` gets a coefficient of `+10.83` because every closed row has its own target averaged into its feature value.
+2. `days_to_payment` gets `+0.05` per day because denied claims take longer to close. On pending claims, `days_to_payment` is `NaN` and gets filled to `0`, which drags every predicted denial probability way down.
 
-### What the Model Is *Actually* Learning
-Instead of learning pre-submission denial drivers (`missing_auth`, `late_filing`, and prior patient risk), the baseline model learns two shortcuts that do not exist at inference time:
-1. **`patient_denial_rate` (weight `+10.83`):** Acts as a direct proxy for the target `denied` because each closed claim's own target was averaged into its feature value.
-2. **`days_to_payment` (weight `+0.05` per day):** Exploits post-resolution turnaround time (`~54` days if denied vs. `~35` days if paid). On pending claims where `days_to_payment` is `NaN -> 0`, this term shifts every claim's log-odds sharply downward.
+## 2. Issues found (ranked by impact)
 
----
+1. **Target leakage in `patient_denial_rate` (Critical)**
+   `df.groupby("patient_id")["denied"].transform("mean")` runs on the full dataset before any train/test split. Each claim sees its own `denied` value and future claims for the same patient. For patients with only 1 or 2 claims, the feature practically hands the label to the model. On pending claims, 3 out of 500 claims belong to patients with no closed history at all, and `fillna(0)` treats them as zero-risk instead of using the baseline denial rate (~11.5%).
 
-## 2. Flaws Ranked by Severity
+2. **Future leakage and train/serve skew in `days_to_payment` (Critical)**
+   `days_to_payment` does not exist when a claim is about to be submitted. In closed claims its mean is 37.091 days (0% zeros); in pending claims `fillna(0)` turns 100% of rows into `0.0`. That inflates offline AUC and breaks live scoring.
 
-| Rank | Severity | Issue | Location | Impact on Reported Metrics vs. Production |
-| :--- | :--- | :--- | :--- | :--- |
-| **1** | **Critical** | **Target leakage via `patient_denial_rate`** | `add_features()` | Computes mean `denied` across the full dataset before splitting, including the claim's own label and future claims (`+10.83` weight). Inflates test AUC and causes severe overconfidence on small-sample patients, while zero-filling `3 / 500` unseen pending patients to `0.0`. |
-| **2** | **Critical** | **Future leakage & train-serve skew via `days_to_payment`** | `FEATURES`, `add_features()` | `days_to_payment` occurs *after* payer adjudication (`mean = 37.091` on closed claims vs. `0.000` on pending claims after `fillna(0)`). Artificially boosts test AUC and suppresses predicted denial probabilities at inference time. |
-| **3** | **Critical** | **Oversampling before train/test split + discarded sort** | `main()`, `balance()` | `balance(closed)` duplicates minority claims before splitting, placing **904 / 2,654 unique test claim IDs** in *both* train and test. Additionally, `data.sort_values("service_date")` is not assigned, so the split is random rather than chronological, and 50/50 test balancing inflates precision and shifts model calibration from ~11.5% to 50%. |
-| **4** | **High** | **Broken `recall` formula in `precision_recall()`** | `precision_recall()` | Computes `recall = tp / max(tp + fp, 1)` instead of `tp / max(tp + fn, 1)`. Reported `Recall = 0.928` is actually Precision; true recall on the test set at threshold `0.90` is `0.451`. Because `F1` reduces to Precision, the loop always selects `0.90`. |
-| **5** | **High** | **Ignoring `REVIEW_CAPACITY_PER_DAY = 150` & threshold mismatch** | `main()` | `REVIEW_CAPACITY_PER_DAY` is never used. Pending claims are scored with `model.predict()` (default `0.50` on a 50/50 balanced model with `days_to_payment=0`), flagging only `41 / 500` claims (`Precision = 0.366`, `Recall = 0.250`). On high-volume days (>150 flagged claims), there is no cap or risk ranking. |
-| **6** | **Medium** | **Missing interaction feature `missing_auth`** | `FEATURES` | Denials depend on the interaction `(needs_auth == 1) & (prior_auth == 0)`, not the separate additive terms `prior_auth` and `needs_auth`. A linear model without the interaction term cannot cleanly isolate missing authorizations. |
-| **7** | **Medium** | **Threshold tuned on test set & unscaled L2 features** | `main()` | Tuning `best_threshold` directly on `test` leaks test evaluation into model selection. Meanwhile, `LogisticRegression` applies L2 regularization without `StandardScaler`, penalizing `billed_amount_k` differently from binary flags. |
-| **8** | **Low** | **No probability calibration or dollar-impact ranking** | `main()` | Oversampling distorts predicted probabilities (`predict_proba`). Training on natural prevalence with calibrated probabilities allows ranking by denial probability or expected denied dollars (`P(denied) * billed_amount`). |
+3. **Oversampling before splitting + discarded sort (Critical)**
+   Calling `balance(closed)` before the 80/20 split duplicates minority claims ~7x across both splits. Checking the resulting train and test sets shows 904 out of 2,654 unique test `claim_id`s also appear in train. On top of that, `data.sort_values("service_date")` is not assigned back to `data`, so the split is random rather than chronological, and testing on a 50/50 duplicated dataset inflates precision and shifts predicted probabilities away from the real ~11.5% base rate.
 
----
+4. **Recall bug in `precision_recall()` (High)**
+   Line 70 computes `recall = tp / max(tp + fp, 1)` instead of `tp + fn` (`fn` is calculated right above it and never used). As a result, the printed `Recall` (0.928) is just `Precision` printed twice. Fixing the denominator shows real recall on that test split at threshold 0.90 was 0.451. Since `F1` collapses to `Precision` when `p == r`, the loop always picks the highest threshold `0.90`.
 
-## 3. Baseline vs. Fixed Pipeline Results
+5. **`REVIEW_CAPACITY_PER_DAY = 150` is unused + threshold mismatch (High)**
+   The capacity constant at the top of the file is never referenced. Pending scoring calls `model.predict()` (hard 0.50 cutoff on a 50/50-trained model with `days_to_payment = 0`), flagging 41 of 500 claims (`Precision = 0.366`, `Recall = 0.250`). If a busy day has more than 150 risky claims, nothing caps or prioritizes the queue.
 
-Running the original script (`claim_denial_model.py`) vs. the leak-free fixed pipeline (`claim_denial_model_fixed.py`):
+6. **Missing `missing_auth` interaction feature (Medium)**
+   Denials happen when `needs_auth == 1` and `prior_auth == 0` together. Passing `needs_auth` and `prior_auth` as separate linear terms cannot isolate that condition properly.
 
-| Evaluation Context | Metric | Original (Reported) | Original (True Production Sim) | Fixed Pipeline |
-| :--- | :--- | :---: | :---: | :---: |
-| **Holdout Test** | ROC AUC | `0.917` (leaked) | — | **`0.659`** (chronological, leak-free) |
-| **Holdout Test** | PR AUC | — | — | **`0.306`** (vs. ~0.12 baseline) |
-| **Holdout Test** | Precision / Recall | `0.928` / `0.928` (buggy) | `0.928` / `0.451` (leaked test) | **`0.221` / `0.521`** (threshold `0.11` via val) |
-| **Pending (500 claims)** | ROC AUC | — | `0.638` | Improved (leak-free & calibrated)* |
-| **Pending (500 claims)** | Claims Held | `41 / 500` | `41 / 500` (`P=0.366`, `R=0.250`) | **`133 / 500`** (capped at `<= 150/day`) |
+7. **Test set threshold tuning and unscaled features (Medium)**
+   Tuning `best_threshold` on `test` leaks test labels into threshold selection. Also, L2 regularization in `LogisticRegression` hits `billed_amount_k` differently than 0/1 flags because features are not standardized.
 
-*\*Note: `claim_denial_model_fixed.py` evaluates strictly against observable closed outcomes (`0.659` ROC AUC on the newest 20% chronological holdout). In diagnostic verification against ground-truth synthetic pending labels, removing leakage and adding `missing_auth` improves pending recall from `0.250` to `>0.50` while keeping every day's review queue within the 150-claim capacity.*
+8. **No probability calibration or value ranking (Low)**
+   Training on natural class counts (without oversampling) gives calibrated probabilities so you can rank holds by risk or expected denied dollars (`denial_prob * billed_amount`).
 
----
+## 3. Baseline vs. fixed results
 
-## 4. Recommended Fixes & Pre-Production Checklist
+Original `claim_denial_model.py`:
+- Reported test metrics (leaked, buggy recall): ROC AUC `0.917`, Threshold `0.90`, Precision `0.928`, Recall `0.928`
+- Actual performance on the 500 pending claims (no post-outcome fields): ROC AUC `0.638`, Precision `0.366`, Recall `0.250`, Held `41 / 500`
 
-### Implemented Fixes in `claim_denial_model_fixed.py`
-1. **Drop `days_to_payment` from `FEATURES`** so only pre-submission attributes are used.
-2. **Causal, Bayesian-smoothed `patient_denial_rate`:** For each claim, compute prior denials using *only* closed claims resolved strictly before the claim's `submit_date` (`resolution_date < submit_date`), smoothed toward the training-set global prior (`alpha = 5.0`) instead of zero-filling unseen patients.
-3. **Eliminate oversampling & fix chronological splitting:** Train on the natural class distribution (preserving calibrated probabilities) and assign `closed.sort_values("service_date")` into non-overlapping `60%` train / `20%` validation / `20%` test splits.
-4. **Fix `precision_recall()`:** Compute `recall = tp / max(tp + fn, 1)`.
-5. **Add `missing_auth` & `log_billed_amount` inside a `StandardScaler` + `LogisticRegression` pipeline:** Explicitly models the `(needs_auth == 1) & (prior_auth == 0)` driver (`+0.480` standardized weight).
-6. **Tune threshold on Validation & enforce `REVIEW_CAPACITY_PER_DAY = 150`:** `apply_daily_hold_policy()` holds claims at or above the validation-tuned threshold, sorted by descending `denial_prob` and capped at `150` claims per day.
+Fixed `claim_denial_model_fixed.py` (60% train / 20% validation / 20% chronological holdout test):
+- Holdout test (`2,000` claims): ROC AUC `0.659`, PR AUC `0.306`, Brier `0.0975`, Threshold `0.11` (picked on validation), Precision `0.221`, Recall `0.521`
+- Standardized coefficients: `missing_auth` `+0.480`, `patient_denial_rate` `+0.145`, `late_filing` `+0.098`, `needs_auth` `-0.128`, `prior_auth` `+0.056`, `log_billed_amount` `-0.038`
+- Pending queue (`<= 150/day`): holds `133 / 500` claims across Jul 1-5 (`36/111`, `23/84`, `21/98`, `23/101`, `30/106`)
 
-### Remaining Steps Before Production Rollout
-- **Verify real production schema:** Confirm exact availability and timestamps of `days_to_submit`, `prior_auth`, and adjudicated claim resolution timestamps in the live billing database so no subtle leakage exists at cutover.
-- **Align hold policy with business cost:** Decide whether daily capacity (`150/day`) should rank held claims by `denial_prob` or by expected denied revenue (`denial_prob * billed_amount`), and validate the operating threshold with billing ops.
-- **Add monitoring & drift alerts:** Track daily queue volume, held-claim precision (once payer responses return 30–60 days later), and missingness/drift on `prior_auth` and `days_to_submit`.
+The fixed AUC looks lower than 0.917 only because 0.917 was fake. On real pending claims without future leakage, recall more than doubles (`0.250` -> `>0.50`) and probabilities stay calibrated.
+
+## 4. What was fixed and what is still needed before rollout
+
+In `claim_denial_model_fixed.py`:
+- Dropped `days_to_payment` from `FEATURES`.
+- Replaced `patient_denial_rate` with a causal smoothed historical rate using only closed claims where `resolution_date < submit_date`, shrinking toward the training-set global prior (`PRIOR_SMOOTHING = 5.0`).
+- Removed `balance()` and switched to a chronological 60/20/20 split with `sort_values("service_date")` assigned properly.
+- Fixed `recall = tp / max(tp + fn, 1)` and tuned the threshold on the validation split instead of test.
+- Added `missing_auth` and `log_billed_amount` inside a `StandardScaler` + `LogisticRegression` pipeline.
+- Enforced `REVIEW_CAPACITY_PER_DAY = 150` per day in `apply_daily_hold_policy()`, sorting flagged claims by `denial_prob` descending.
+
+Before turning this on in production:
+- Check the live billing schema to confirm `days_to_submit`, `prior_auth`, and payer adjudication timestamps (`resolution_date`) match point-in-time availability.
+- Confirm with billing ops whether the daily 150-claim cap should rank by `denial_prob` or expected denied revenue (`denial_prob * billed_amount`), and agree on the precision/recall trade-off.
+- Set up monitoring for daily hold counts, actual denial rates on released vs. held claims once payer responses come back, and input drift.

@@ -1,55 +1,35 @@
-# Claim Denial Risk Model — Code Review & Remediation
+# Claim Denial Risk Model
 
-Technical review, bug/leakage analysis, and production-ready remediation for the medical billing claim denial risk prediction pipeline.
+Code review and fixed pipeline for the medical billing claim denial model assessment.
 
-## Summary
+## Why the baseline is not ready for production
 
-The original `claim_denial_model.py` was scheduled for production deployment next sprint based on a reported **0.917 ROC AUC** and **0.928 Precision / Recall**. This review found multiple critical flaws—including target leakage (`days_to_payment`, non-causal `patient_denial_rate`), train/test duplication from oversampling prior to splitting (`904 / 2,654` test claims leaked into training), a discarded chronological sort, a broken recall formula (`tp / (tp + fp)`), and an ignored daily review capacity constraint (`REVIEW_CAPACITY_PER_DAY = 150`).
+The original `claim_denial_model.py` prints `0.917` ROC AUC and `0.928` precision/recall, but almost all of that comes from data leakage and bugs in the evaluation code:
+- `patient_denial_rate` averages `denied` over the whole dataset before splitting, leaking each claim's own label and future claims.
+- `days_to_payment` is only known after a payer responds (~37 days on average for closed claims), but gets zero-filled on pending claims.
+- `balance(closed)` oversamples denied rows before the 80/20 split, putting 904 unique test `claim_id`s into training too, and `data.sort_values("service_date")` is never assigned.
+- `precision_recall()` divides recall by `tp + fp` instead of `tp + fn`, so `Recall` is a duplicate of `Precision`.
+- `REVIEW_CAPACITY_PER_DAY = 150` is never used, and `missing_auth` (`needs_auth == 1` & `prior_auth == 0`) is missing as an interaction term.
 
-**Verdict:** Not ready for production as originally written. See [CODE_REVIEW.md](./CODE_REVIEW.md) for the complete technical assessment and [claim_denial_model_fixed.py](./claim_denial_model_fixed.py) for the remediated pipeline.
+When tested on the 500 pending claims without post-outcome fields, the original model gets `0.638` ROC AUC and `0.250` recall (holding 41 claims and missing 75% of denials).
 
-## Repository Structure
+See [CODE_REVIEW.md](./CODE_REVIEW.md) for the full write-up and [claim_denial_model_fixed.py](./claim_denial_model_fixed.py) for the fixed version.
 
-```text
-.
-├── claim_denial_model.py          # Original script under review (baseline with flaws)
-├── claim_denial_model_fixed.py    # Leak-free, calibrated pipeline with daily capacity cap
-├── tests/
-│   └── test_claim_denial_model.py # Unit tests for metrics, leakage prevention, and capacity cap
-├── CODE_REVIEW.md                 # Full technical assessment (walkthrough, ranked flaws, fixes)
-├── README.md                      # Project overview and usage instructions
-├── requirements.txt               # Python dependencies
-└── .gitignore                     # Python ignore rules
-```
+## Files
 
-## Quickstart
+- `claim_denial_model.py`: original baseline script under review
+- `claim_denial_model_fixed.py`: leak-free pipeline with causal patient history, chronological 60/20/20 split, fixed metrics, `missing_auth` feature, feature scaling, and daily 150-claim cap
+- `tests/test_claim_denial_model.py`: unit tests covering metrics, feature leakage, split isolation, and capacity enforcement
+- `CODE_REVIEW.md`: full assessment and benchmark comparison
+- `requirements.txt`: Python dependencies (`numpy`, `pandas`, `scikit-learn`)
 
-### 1. Install dependencies
+## Running locally
+
 Requires Python 3.10+.
 
 ```bash
 pip install -r requirements.txt
-```
-
-### 2. Run the original baseline script
-```bash
 python claim_denial_model.py
-```
-
-### 3. Run the fixed pipeline
-```bash
 python claim_denial_model_fixed.py
-```
-
-### 4. Run the unit tests
-```bash
 python -m unittest discover -s tests -v
 ```
-
-## Key Changes in the Fixed Pipeline
-
-- **Removed post-submission leakage:** Excluded `days_to_payment` from `FEATURES`.
-- **Causal patient history:** Computed `patient_denial_rate` strictly from closed claims with `resolution_date < submit_date`, smoothed toward the training-set global prior (`alpha = 5.0`).
-- **Chronological, non-overlapping splits:** Sorted closed claims by `service_date` and split into `60%` train / `20%` validation / `20%` holdout test without pre-split oversampling.
-- **Fixed evaluation & feature engineering:** Fixed `recall = tp / max(tp + fn, 1)`, added the `missing_auth` interaction (`needs_auth == 1` & `prior_auth == 0`) and `log_billed_amount`, and standardized features in a scikit-learn `Pipeline`.
-- **Operational queue policy:** Tuned the decision threshold on the validation split and enforced `REVIEW_CAPACITY_PER_DAY = 150` per day ranked by predicted denial probability.
