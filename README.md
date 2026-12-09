@@ -1,31 +1,10 @@
 # Claim Denial Risk Model
 
-Code review and fixed pipeline for the medical billing claim denial model assessment.
+A small synthetic example of scoring claims for denial risk. It includes an intentionally flawed baseline, a time-aware version, tests, and a code review.
 
-## Why the baseline is not ready for production
+## Run it
 
-The original `claim_denial_model.py` prints `0.917` ROC AUC and `0.928` precision/recall, but almost all of that comes from data leakage and bugs in the evaluation code:
-- `patient_denial_rate` averages `denied` over the whole dataset before splitting, leaking each claim's own label and future claims.
-- `days_to_payment` is only known after a payer responds (~37 days on average for closed claims), but gets zero-filled on pending claims.
-- `balance(closed)` oversamples denied rows before the 80/20 split, putting 904 unique test `claim_id`s into training too, and `data.sort_values("service_date")` is never assigned.
-- `precision_recall()` divides recall by `tp + fp` instead of `tp + fn`, so `Recall` is a duplicate of `Precision`.
-- `REVIEW_CAPACITY_PER_DAY = 150` is never used, and `missing_auth` (`needs_auth == 1` & `prior_auth == 0`) is missing as an interaction term.
-
-When tested on the 500 pending claims without post-outcome fields, the original model gets `0.638` ROC AUC and `0.250` recall (holding 41 claims and missing 75% of denials).
-
-See [CODE_REVIEW.md](./CODE_REVIEW.md) for the full write-up and [claim_denial_model_fixed.py](./claim_denial_model_fixed.py) for the fixed version.
-
-## Files
-
-- `claim_denial_model.py`: original baseline script under review
-- `claim_denial_model_fixed.py`: leak-free pipeline with causal patient history, chronological 60/20/20 split, fixed metrics, `missing_auth` feature, feature scaling, and daily 150-claim cap
-- `tests/test_claim_denial_model.py`: unit tests covering metrics, feature leakage, split isolation, and capacity enforcement
-- `CODE_REVIEW.md`: full assessment and benchmark comparison
-- `requirements.txt`: Python dependencies (`numpy`, `pandas`, `scikit-learn`)
-
-## Running locally
-
-Requires Python 3.10+.
+Requires Python 3.10 or newer.
 
 ```bash
 pip install -r requirements.txt
@@ -33,3 +12,23 @@ python claim_denial_model.py
 python claim_denial_model_fixed.py
 python -m unittest discover -s tests -v
 ```
+
+`claim_denial_model.py` is kept as the original baseline for comparison. Use `claim_denial_model_fixed.py` for the corrected example.
+
+## What changed
+
+- The model scores at claim submission. It uses authorization status, filing delay, billed amount, and denial history available by then. It does not use `days_to_payment` or the claim's own denial outcome.
+- Patient history only uses outcomes resolved before the claim's submission date. The smoothed baseline only uses earlier resolved outcomes from other patients; its starting prior is 10%.
+- Splits are grouped by submission date. Training claims must have resolved before validation starts, and validation claims must have resolved before the test period starts.
+- The threshold is chosen on validation data. The test set is held back for reporting.
+- The review queue ranks claims by predicted denial probability and limits holds to 150 per submission date.
+
+## Example run
+
+With the bundled random seed, the corrected script keeps 5,370 training claims, 1,345 validation claims, and 1,992 test claims after removing labels that were not yet resolved at each cutoff. Its synthetic holdout results are ROC AUC 0.631, PR AUC 0.299, Brier score 0.1010, precision 0.385, and recall 0.262. It flags 39 of 500 synthetic pending claims.
+
+These numbers describe the generated data only. A Brier score alone does not establish that probabilities are calibrated, and the pending outcomes are hidden by the generator, so the pending queue has no measured precision or recall here.
+
+## Before using real claims
+
+Confirm that submission, authorization, and outcome-resolution timestamps mean the same thing in the source system. Replace the example 10% starting prior with a value approved for the target population, then evaluate on a later period of real, mature claims. Review whether the queue should rank by denial probability or by expected dollars before using it operationally.
